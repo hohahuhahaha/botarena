@@ -1,0 +1,176 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8">
+<title>BotArena — replayable duel arena for autonomous bots</title>
+<style>
+ body{font-family:system-ui,sans-serif;margin:0;background:#10141c;color:#e8ecf3}
+ header{padding:14px 20px;background:#171d29;display:flex;gap:18px;align-items:baseline}
+ header h1{margin:0;font-size:22px} nav button{margin-right:6px}
+ button,select,input{background:#232c3d;color:#e8ecf3;border:1px solid #3a465e;border-radius:6px;padding:6px 10px}
+ button:hover{background:#2d3850} main{padding:18px 20px;max-width:1080px}
+ table{border-collapse:collapse;width:100%;margin-top:10px}
+ th,td{border:1px solid #2c364a;padding:5px 8px;text-align:right;font-variant-numeric:tabular-nums}
+ th{background:#1b2333} td:first-child,th:first-child{text-align:left}
+ tr.winA td{background:#17301f} tr.winB td{background:#33203a} tr.cur td{outline:2px solid #e8b93e}
+ .meta{font-size:15px;margin:8px 0}.hash{font-family:ui-monospace,monospace;color:#e8b93e}
+ .seedhash{font-size:48px;line-height:1.15;font-weight:700;margin:10px 0}
+ .seedhash .hash{font-size:48px}
+ section{display:none} section.on{display:block} pre{background:#0b0f16;padding:12px;overflow:auto}
+ .row{display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin:8px 0}
+</style></head><body>
+<header><h1>BotArena</h1><nav>
+ <button data-tab="arena">Arena / live duel</button><button data-tab="replay">Replay</button>
+ <button data-tab="board">Leaderboard</button><button data-tab="compare">Version comparison</button>
+ <button data-tab="dev">Developer</button></nav></header>
+<main>
+<section id="arena" class="on">
+ <div class="row"><label>Bot A <select id="botA"></select></label>
+ <label>Bot B <select id="botB"></select></label>
+ <label>Seed <input id="seed" type="number" value="47"></label>
+ <button id="newDuel">New duel</button><button id="playBtn">Play</button>
+ <button id="pauseBtn">Pause</button><button id="backBtn">◀ Step</button><button id="fwdBtn">Step ▶</button></div>
+ <div class="meta" id="duelMeta"></div><div id="duelTable"></div>
+</section>
+<section id="replay">
+ <div class="row"><label>Seed <input id="rSeed" type="number" value="47"></label>
+ <label>Bot A <select id="rBotA"></select></label><label>Bot B <select id="rBotB"></select></label>
+ <button id="loadReplay">Open replay</button><button id="rBack">◀</button><button id="rFwd">▶</button></div>
+ <div class="meta" id="replayMeta"></div><div id="replayTable"></div>
+</section>
+<section id="board">
+ <div class="row"><label>League seed <input id="lSeed" type="number" value="7"></label>
+ <button id="runLeague">Run round-robin</button></div><div id="boardTable"></div>
+</section>
+<section id="compare">
+ <div class="row"><label>Version X <select id="cmpX"></select></label>
+ <label>Version Y <select id="cmpY"></select></label>
+ <label>Seed <input id="cmpSeed" type="number" value="100"></label>
+ <button id="runCmp">Compare vs same 3 opponents</button></div><div id="cmpOut"></div>
+</section>
+<section id="dev">
+ <h2>Bot interface</h2>
+ <p>A bot is a JavaScript function <code>fn(view) -&gt; integer bid | null</code> (null = pass).
+ <code>view</code> = { order:{size,ceiling}, index, ordersLeft, myCapacity, oppCapacity,
+ myScore, oppScore, costPerUnit, seed }. A bid is valid only if
+ <code>cost &lt; bid &le; ceiling</code> and you have the capacity. Lowest valid bid wins;
+ ties go to seat priority. Every duel is 30 orders played twice with seats swapped.</p>
+ <div id="botList"></div>
+ <h2>Duel log export / import (JSON)</h2>
+ <div class="row"><button id="exportBtn">Export current duel log</button>
+ <input type="file" id="importFile" accept=".json"></div>
+ <pre id="logOut"></pre>
+</section>
+</main>
+<script src="engine.js"></script>
+<script>
+"use strict";
+var BA = window.BotArena, $ = function (id) { return document.getElementById(id); };
+document.querySelectorAll("nav button").forEach(function (b) {
+  b.onclick = function () {
+    document.querySelectorAll("section").forEach(function (s) { s.classList.remove("on"); });
+    $(b.dataset.tab).classList.add("on");
+  };
+});
+["botA","botB","rBotA","rBotB","cmpX","cmpY"].forEach(function (id) {
+  BA.BOTS.forEach(function (bot) {
+    var o = document.createElement("option"); o.value = o.textContent = bot.name; $(id).appendChild(o);
+  });
+});
+$("botB").selectedIndex = 2; $("rBotB").selectedIndex = 2; $("cmpY").selectedIndex = 2;
+
+var duel = null, cursor = 0, timer = null;
+function flatRows(log) {
+  return log.leg1.map(function (r) { return { leg: 1, r: r, a: log.botA, b: log.botB }; })
+    .concat(log.leg2.map(function (r) { return { leg: 2, r: r, a: log.botB, b: log.botA }; }));
+}
+function renderDuel(el, metaEl, log, upto, bigSeedHash) {
+  metaEl.innerHTML = (bigSeedHash ? "<div class='seedhash'>seed " + log.seed +
+    " · log hash <span class='hash'>" + log.hash + "</span></div>" : "") +
+    log.botA + " vs " + log.botB + " · seed <b>" + log.seed +
+    "</b> · log hash <span class='hash'>" + log.hash + "</span> · total " +
+    log.totalA + " : " + log.totalB + " · winner: <b>" + log.winner + "</b>";
+  var rows = flatRows(log), html = "<table><tr><th>Leg</th><th>#</th><th>Size</th><th>Ceiling</th>" +
+    "<th>Bid (seat A)</th><th>Bid (seat B)</th><th>Winner</th><th>Why</th><th>Profit</th>" +
+    "<th>Cap A/B</th><th>Score A/B</th></tr>";
+  rows.forEach(function (x, i) {
+    if (i >= upto) return;
+    var r = x.r, winName = r.winner === 0 ? x.a : r.winner === 1 ? x.b : "—";
+    html += "<tr class='" + (i === upto - 1 ? "cur " : "") +
+      (r.winner === 0 ? "winA" : r.winner === 1 ? "winB" : "") + "'><td>" + x.leg +
+      "</td><td>" + (r.i + 1) + "</td><td>" + r.size + "</td><td>" + r.ceiling +
+      "</td><td>" + (r.bidA === null ? "pass" : r.bidA) + "</td><td>" +
+      (r.bidB === null ? "pass" : r.bidB) + "</td><td>" + winName + "</td><td>" + r.reason +
+      "</td><td>" + r.profit + "</td><td>" + r.capA + "/" + r.capB +
+      "</td><td>" + r.scoreA + "/" + r.scoreB + "</td></tr>";
+  });
+  el.innerHTML = html + "</table>";
+}
+function newDuel(startAt) {
+  duel = BA.playDuel(BA.botByName($("botA").value), BA.botByName($("botB").value),
+                     parseInt($("seed").value, 10) || 0);
+  cursor = startAt || 0; renderDuel($("duelTable"), $("duelMeta"), duel, cursor);
+}
+$("newDuel").onclick = function () { newDuel(0); };
+$("fwdBtn").onclick = function () { cursor = Math.min(60, cursor + 1);
+  renderDuel($("duelTable"), $("duelMeta"), duel, cursor); };
+$("backBtn").onclick = function () { cursor = Math.max(0, cursor - 1);
+  renderDuel($("duelTable"), $("duelMeta"), duel, cursor); };
+$("playBtn").onclick = function () { clearInterval(timer);
+  timer = setInterval(function () { if (cursor >= 60) return clearInterval(timer);
+    $("fwdBtn").onclick(); }, 350); };
+$("pauseBtn").onclick = function () { clearInterval(timer); };
+
+var replay = null, rCursor = 0;
+$("loadReplay").onclick = function () {
+  replay = BA.playDuel(BA.botByName($("rBotA").value), BA.botByName($("rBotB").value),
+                       parseInt($("rSeed").value, 10) || 0);
+  rCursor = 60; renderDuel($("replayTable"), $("replayMeta"), replay, rCursor, true);
+};
+$("rFwd").onclick = function () { rCursor = Math.min(60, rCursor + 1);
+  if (replay) renderDuel($("replayTable"), $("replayMeta"), replay, rCursor, true); };
+$("rBack").onclick = function () { rCursor = Math.max(0, rCursor - 1);
+  if (replay) renderDuel($("replayTable"), $("replayMeta"), replay, rCursor, true); };
+
+$("runLeague").onclick = function () {
+  var rows = BA.roundRobin(parseInt($("lSeed").value, 10) || 0);
+  var html = "<table><tr><th>Bot</th><th>W</th><th>D</th><th>L</th><th>League pts</th><th>Avg score</th></tr>";
+  rows.forEach(function (r) { html += "<tr><td>" + r.name + "</td><td>" + r.w + "</td><td>" + r.d +
+    "</td><td>" + r.l + "</td><td>" + r.pts + "</td><td>" + (r.score / r.games).toFixed(1) + "</td></tr>"; });
+  $("boardTable").innerHTML = html + "</table>";
+};
+$("runCmp").onclick = function () {
+  var x = BA.botByName($("cmpX").value), y = BA.botByName($("cmpY").value);
+  var opps = BA.BOTS.filter(function (b) { return b !== x && b !== y; }).slice(0, 3);
+  var res = BA.compareVersions(x, y, opps, parseInt($("cmpSeed").value, 10) || 0);
+  var html = "<table><tr><th>Opponent</th><th>Seed</th><th>" + x.name + "</th><th>" + y.name +
+             "</th><th>Diff</th><th>Changed orders</th></tr>";
+  res.forEach(function (r) { html += "<tr><td>" + r.opponent + "</td><td>" + r.seed + "</td><td>" +
+    r.xTotal + "</td><td>" + r.yTotal + "</td><td>" + (r.yTotal - r.xTotal) + "</td><td>" +
+    r.changed.length + "</td></tr>"; });
+  $("cmpOut").innerHTML = html + "</table><p>Changed orders (leg/order): " +
+    res.map(function (r) { return r.opponent + ": " +
+      r.changed.map(function (c) { return c.leg + "/" + c.order; }).join(", "); }).join(" · ") + "</p>";
+};
+$("botList").innerHTML = BA.BOTS.map(function (b) {
+  return "<p><b>" + b.name + "</b> — " + b.desc + "</p>"; }).join("");
+$("exportBtn").onclick = function () {
+  var blob = new Blob([BA.exportDuelLogJson(duel)], { type: "application/json" });
+  var a = document.createElement("a"); a.href = URL.createObjectURL(blob);
+  a.download = "botarena-duel-seed" + duel.seed + "-" + duel.hash + ".json"; a.click();
+};
+$("importFile").onchange = function (e) {
+  e.target.files[0].text().then(function (t) {
+    var log = BA.importDuelLogJson(t);
+    $("logOut").textContent = "Imported duel: " + log.botA + " vs " + log.botB +
+      " seed " + log.seed + " hash " + log.hash + " total " + log.totalA + ":" + log.totalB +
+      " winner " + log.winner;
+  });
+};
+newDuel(24); $("loadReplay").onclick(); $("runLeague").onclick(); $("runCmp").onclick();
+// Deep link: #arena / #replay / #board / #compare / #dev opens that screen.
+function openHashTab() {
+  var tab = location.hash.replace("#", "").replace(/^tab=/, "");
+  if (tab && $(tab)) { document.querySelectorAll("section").forEach(function (s) { s.classList.remove("on"); });
+    $(tab).classList.add("on"); }
+}
+openHashTab(); window.addEventListener("hashchange", openHashTab);
+</script></body></html>
